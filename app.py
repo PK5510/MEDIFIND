@@ -1,14 +1,7 @@
-
 import os
 import sys
 import sqlite3
 import secrets
-import hmac
-import hashlib
-import json
-import re
-import smtplib
-from email.message import EmailMessage
 from datetime import datetime, timedelta
 from functools import wraps
 from pathlib import Path
@@ -19,10 +12,6 @@ from flask import (
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
-from twilio.rest import Client
-from dotenv import load_dotenv
-
-load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "medifind.db"
@@ -54,15 +43,7 @@ def init_db():
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('customer','pharmacy','admin')),
             premium_until TEXT DEFAULT '',
-            created_at TEXT NOT NULL,
-            phone TEXT DEFAULT ''
-        );
-        CREATE TABLE IF NOT EXISTS otp_challenges (
-            id TEXT PRIMARY KEY, purpose TEXT NOT NULL, email TEXT NOT NULL,
-            phone TEXT NOT NULL, email_otp_hash TEXT NOT NULL,
-            sms_otp_hash TEXT NOT NULL, payload TEXT DEFAULT '',
-            attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
-            expires_at TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0
+            created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS pharmacies (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -121,15 +102,6 @@ def init_db():
             created_at TEXT NOT NULL
         );
         """)
-        # Add phone column without deleting or replacing existing user records.
-        user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)").fetchall()}
-        if "phone" not in user_columns:
-            db.execute("ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''")
-        # Existing pharmacy accounts inherit the contact number already on their profile.
-        db.execute("""UPDATE users SET phone=(SELECT pharmacies.phone FROM pharmacies
-            WHERE pharmacies.owner_id=users.id LIMIT 1)
-            WHERE (phone IS NULL OR phone='') AND role='pharmacy'""")
-
         # Backward-compatible migration for databases created by the earlier version.
         user_columns = {row[1] for row in db.execute("PRAGMA table_info(users)").fetchall()}
         if "premium_until" not in user_columns:
@@ -186,11 +158,6 @@ def init_db():
                 price = round(base_prices[midx] * (0.91 + idx * 0.035 + (midx % 3) * 0.025), 2)
                 db.execute("INSERT OR IGNORE INTO inventory(pharmacy_id,medicine_id,quantity,price,updated_at) VALUES(?,?,?,?,?)",
                            (pharmacy_id, med["id"], 8 + ((idx * 7 + midx * 3) % 31), price, now()))
-
-        # Ensure seeded pharmacy accounts also have the phone used by OTP login.
-        db.execute("""UPDATE users SET phone=(SELECT pharmacies.phone FROM pharmacies
-            WHERE pharmacies.owner_id=users.id LIMIT 1)
-            WHERE role='pharmacy' AND (phone IS NULL OR phone='')""")
 
 def current_user():
     return session.get("user")
@@ -301,15 +268,13 @@ REGISTER = r"""
 <form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
 <label>Full name / Contact person</label><input name="name" required maxlength="100" placeholder="Your name">
 <label>Email address</label><input type="email" name="email" required maxlength="120" placeholder="you@example.com">
-<label>Mobile number with country code</label><input type="tel" name="phone" required maxlength="16" pattern="\+[1-9][0-9]{7,14}" placeholder="+919876543210">
-<div class="muted small">Both email and mobile number will be verified using OTP.</div>
 <label>Password (minimum 8 characters)</label><input type="password" name="password" required minlength="8">
 <label>Account type</label><select name="role" id="role" onchange="document.getElementById('pharmacy-fields').style.display=this.value==='pharmacy'?'block':'none'">
 <option value="customer" {% if selected_role=='customer' %}selected{% endif %}>Customer</option><option value="pharmacy" {% if selected_role=='pharmacy' %}selected{% endif %}>Pharmacy</option></select>
 <div id="pharmacy-fields" style="display:{{ 'block' if selected_role=='pharmacy' else 'none' }}">
 <label>Pharmacy name</label><input name="pharmacy_name" maxlength="150" placeholder="Pharmacy name">
 <label>Street address</label><input name="address" maxlength="250" placeholder="Shop address">
-<div class="form-row"><div><label>City / Area</label><input name="city" maxlength="100" placeholder="Bengaluru"></div><div><label>Pharmacy contact phone</label><input name="pharmacy_phone" maxlength="20" placeholder="Contact number"></div></div>
+<div class="form-row"><div><label>City / Area</label><input name="city" maxlength="100" placeholder="Bengaluru"></div><div><label>Phone</label><input name="phone" maxlength="20" placeholder="Contact number"></div></div>
 </div><button class="btn" style="width:100%;margin-top:20px">Create account</button></form>
 <p class="muted small">Already registered? <a style="color:#087f5b;font-weight:700" href="{{ url_for('login') }}">Log in</a></p></div>
 """
@@ -317,34 +282,7 @@ REGISTER = r"""
 LOGIN = r"""
 <div class="form-card"><div class="eyebrow" style="color:#0b8c65">Welcome back</div><h1 style="margin:7px 0">Log in to MediFind</h1><p class="muted">Access your medicine search or pharmacy workspace.</p>
 <form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><label>Email address</label><input type="email" name="email" required><label>Password</label><input type="password" name="password" required><button class="btn" style="width:100%;margin-top:20px">Log in</button></form>
-<p class="muted small"><a style="color:#087f5b;font-weight:700" href="{{ url_for('forgot_password') }}">Forgot password?</a></p>
 <p class="muted small">New to MediFind? <a style="color:#087f5b;font-weight:700" href="{{ url_for('register') }}">Create an account</a></p></div>
-"""
-
-OTP_VERIFY = r"""
-<div class="form-card"><div class="eyebrow" style="color:#0b8c65">🔐 Two-channel verification</div>
-<h1 style="margin:7px 0">Verify your identity</h1><p class="muted">Enter the 6-digit codes sent to your email and mobile number.</p>
-<form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}"><input type="hidden" name="challenge_id" value="{{ challenge_id }}">
-<label>Email OTP</label><input name="email_otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>
-<label>SMS OTP</label><input name="sms_otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required>
-<button class="btn" style="width:100%;margin-top:20px">Verify and continue</button></form>
-<p class="muted small">Codes expire in 5 minutes.</p></div>
-"""
-
-FORGOT_PASSWORD = r"""
-<div class="form-card"><h1>Forgot password?</h1><p class="muted">Enter the email and mobile number registered to your account.</p>
-<form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-<label>Email address</label><input type="email" name="email" required>
-<label>Mobile number with country code</label><input type="tel" name="phone" required pattern="\+[1-9][0-9]{7,14}" placeholder="+919876543210">
-<button class="btn" style="width:100%;margin-top:20px">Send OTPs</button></form></div>
-"""
-
-RESET_PASSWORD = r"""
-<div class="form-card"><h1>Set a new password</h1>
-<form method="post"><input type="hidden" name="_csrf" value="{{ csrf_token() }}">
-<label>New password</label><input type="password" name="password" minlength="8" maxlength="128" required>
-<label>Confirm password</label><input type="password" name="confirm_password" minlength="8" maxlength="128" required>
-<button class="btn" style="width:100%;margin-top:20px">Reset password</button></form></div>
 """
 
 SEARCH = r"""
@@ -420,243 +358,56 @@ def unused_filter(value):
 def home():
     return page("Home", HOME)
 
-# -------------------- OTP AUTHENTICATION --------------------
-OTP_EXPIRY_MINUTES = 5
-OTP_MAX_ATTEMPTS = 5
-OTP_RESEND_SECONDS = 60
-
-
-def valid_mobile(phone):
-    return bool(re.fullmatch(r"\+[1-9]\d{7,14}", phone or ""))
-
-
-def otp_digest(challenge_id, channel, code):
-    msg = f"{challenge_id}:{channel}:{code}".encode()
-    return hmac.new(app.secret_key.encode(), msg, hashlib.sha256).hexdigest()
-
-
-def send_email_otp(email, code, purpose):
-    sender = os.environ.get("SMTP_EMAIL")
-    password = os.environ.get("SMTP_PASSWORD")
-    host = os.environ.get("SMTP_HOST", "smtp.gmail.com")
-    port = int(os.environ.get("SMTP_PORT", "587"))
-    if not sender or not password:
-        raise RuntimeError("Set SMTP_EMAIL and SMTP_PASSWORD in your environment.")
-    msg = EmailMessage()
-    msg["Subject"] = "MediFind verification code"
-    msg["From"] = sender
-    msg["To"] = email
-    msg.set_content(f"Your MediFind {purpose.replace('-', ' ')} OTP is {code}. It expires in 5 minutes. Do not share it.")
-    with smtplib.SMTP(host, port, timeout=20) as server:
-        server.starttls()
-        server.login(sender, password)
-        server.send_message(msg)
-
-
-def send_sms_otp(phone, code):
-    sid = os.environ.get("TWILIO_ACCOUNT_SID")
-    token = os.environ.get("TWILIO_AUTH_TOKEN")
-    sender = os.environ.get("TWILIO_PHONE_NUMBER")
-    if not all([sid, token, sender]):
-        raise RuntimeError("Twilio credentials are not configured.")
-    Client(sid, token).messages.create(
-        body=f"Your MediFind OTP is {code}. It expires in 5 minutes. Do not share it.",
-        from_=sender, to=phone
-    )
-
-
-def create_otp_challenge(purpose, email, phone, payload=None):
-    challenge_id = secrets.token_urlsafe(32)
-    email_code = f"{secrets.randbelow(1000000):06d}"
-    sms_code = f"{secrets.randbelow(1000000):06d}"
-    created = datetime.now().astimezone()
-    expires = created + timedelta(minutes=OTP_EXPIRY_MINUTES)
-    with get_db() as db:
-        last = db.execute("SELECT created_at FROM otp_challenges WHERE email=? ORDER BY created_at DESC LIMIT 1", (email,)).fetchone()
-        if last:
-            try:
-                if (created - datetime.fromisoformat(last["created_at"])).total_seconds() < OTP_RESEND_SECONDS:
-                    return None, "Please wait 60 seconds before requesting another OTP."
-            except ValueError:
-                pass
-        db.execute("DELETE FROM otp_challenges WHERE expires_at < ? OR consumed=1", (created.isoformat(),))
-        db.execute("""INSERT INTO otp_challenges
-            (id,purpose,email,phone,email_otp_hash,sms_otp_hash,payload,attempts,created_at,expires_at,consumed)
-            VALUES(?,?,?,?,?,?,?,0,?,?,0)""",
-            (challenge_id,purpose,email,phone,otp_digest(challenge_id,"email",email_code),
-             otp_digest(challenge_id,"sms",sms_code),json.dumps(payload or {}),created.isoformat(),expires.isoformat()))
-    try:
-        send_email_otp(email,email_code,purpose)
-        send_sms_otp(phone,sms_code)
-    except Exception:
-        app.logger.exception("OTP delivery failed")
-        with get_db() as db:
-            db.execute("DELETE FROM otp_challenges WHERE id=?", (challenge_id,))
-        return None, "OTP delivery failed. Check SMTP and Twilio settings."
-    return challenge_id, None
-
-
-def verify_otp_challenge(challenge_id,email_code,sms_code):
-    with get_db() as db:
-        row=db.execute("SELECT * FROM otp_challenges WHERE id=?",(challenge_id,)).fetchone()
-        if not row: return None,"Verification session not found. Start again."
-        if row["consumed"]: return None,"These OTPs have already been used."
-        if datetime.now().astimezone() >= datetime.fromisoformat(row["expires_at"]):
-            db.execute("DELETE FROM otp_challenges WHERE id=?",(challenge_id,))
-            return None,"OTP expired. Start again."
-        if row["attempts"] >= OTP_MAX_ATTEMPTS: return None,"Maximum attempts reached. Start again."
-        ok1=hmac.compare_digest(otp_digest(challenge_id,"email",email_code),row["email_otp_hash"])
-        ok2=hmac.compare_digest(otp_digest(challenge_id,"sms",sms_code),row["sms_otp_hash"])
-        if not (ok1 and ok2):
-            db.execute("UPDATE otp_challenges SET attempts=attempts+1 WHERE id=?",(challenge_id,))
-            return None,"One or both OTPs are incorrect."
-        db.execute("UPDATE otp_challenges SET consumed=1 WHERE id=?",(challenge_id,))
-        return dict(row),None
-
-
 @app.route("/register", methods=["GET", "POST"])
 def register():
-    selected_role=request.args.get("role","customer")
-    if request.method=="POST":
-        name=request.form.get("name","").strip()
-        email=request.form.get("email","").strip().lower()
-        phone=request.form.get("phone","").strip()
-        password=request.form.get("password","")
-        role=request.form.get("role","customer")
-        if role not in ("customer","pharmacy"):
-            flash("Invalid account type.","error"); return redirect(url_for("register"))
-        if not name or not email or len(password)<8 or not valid_mobile(phone):
-            flash("Enter all required details, a valid international mobile number and a password of at least 8 characters.","error")
-            return redirect(url_for("register",role=role))
-        pharmacy={}
-        if role=="pharmacy":
-            pharmacy={"pharmacy_name":request.form.get("pharmacy_name","").strip(),"address":request.form.get("address","").strip(),
-                      "city":request.form.get("city","").strip(),"phone":request.form.get("pharmacy_phone","").strip()}
-            if not all(pharmacy.values()):
-                flash("Please complete all pharmacy details.","error"); return redirect(url_for("register",role=role))
-        with get_db() as db:
-            exists=db.execute("SELECT id FROM users WHERE lower(email)=lower(?) OR phone=?",(email,phone)).fetchone()
-        if exists:
-            flash("That email address or mobile number is already registered.","error"); return redirect(url_for("register",role=role))
-        payload={"name":name,"password_hash":generate_password_hash(password),"role":role,"pharmacy":pharmacy}
-        cid,error=create_otp_challenge("registration",email,phone,payload)
-        if error:
-            flash(error,"error"); return redirect(url_for("register",role=role))
-        flash("Verification codes sent to your email and mobile number.")
-        return redirect(url_for("verify_otp",challenge_id=cid))
-    return page("Register",REGISTER,selected_role=selected_role)
-
+    selected_role = request.args.get("role", "customer")
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        role = request.form.get("role", "customer")
+        if role not in ("customer", "pharmacy"):
+            flash("Invalid account type.", "error")
+            return redirect(url_for("register"))
+        if not name or not email or len(password) < 8:
+            flash("Enter all required details. Password must be at least 8 characters.", "error")
+            return redirect(url_for("register", role=role))
+        try:
+            with get_db() as db:
+                cur = db.execute("INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
+                                 (name,email,generate_password_hash(password),role,now()))
+                user_id = cur.lastrowid
+                if role == "pharmacy":
+                    pname = request.form.get("pharmacy_name", "").strip()
+                    address = request.form.get("address", "").strip()
+                    city = request.form.get("city", "").strip()
+                    phone = request.form.get("phone", "").strip()
+                    if not all([pname,address,city,phone]):
+                        raise ValueError("Please complete all pharmacy details.")
+                    db.execute("INSERT INTO pharmacies(owner_id,name,address,city,phone,created_at) VALUES(?,?,?,?,?,?)",
+                               (user_id,pname,address,city,phone,now()))
+            flash("Account created. You can now log in.")
+            return redirect(url_for("login"))
+        except sqlite3.IntegrityError:
+            flash("That email address is already registered.", "error")
+        except ValueError as exc:
+            flash(str(exc), "error")
+    return page("Register", REGISTER, selected_role=selected_role)
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if request.method=="POST":
-        email=request.form.get("email","").strip().lower(); password=request.form.get("password","")
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
         with get_db() as db:
-            user=db.execute("SELECT * FROM users WHERE lower(email)=lower(?)",(email,)).fetchone()
-        if not user or not check_password_hash(user["password_hash"],password):
-            flash("Invalid email or password.","error"); return page("Log in",LOGIN)
-        phone=(user["phone"] or "").strip()
-        if not valid_mobile(phone):
-            flash("A valid mobile number is not saved for this account. Ask the administrator to update it.","error")
-            return page("Log in",LOGIN)
-        cid,error=create_otp_challenge("login",user["email"],phone)
-        if error:
-            flash(error,"error"); return page("Log in",LOGIN)
-        flash("Login OTPs sent to your registered email and mobile.")
-        return redirect(url_for("verify_otp",challenge_id=cid))
-    return page("Log in",LOGIN)
-
-
-@app.route("/verify-otp",methods=["GET","POST"])
-def verify_otp():
-    cid=request.values.get("challenge_id","").strip()
-    if not cid:
-        flash("Verification session is missing. Start again.","error"); return redirect(url_for("login"))
-    if request.method=="POST":
-        e=request.form.get("email_otp","").strip(); m=request.form.get("sms_otp","").strip()
-        if not re.fullmatch(r"\d{6}",e) or not re.fullmatch(r"\d{6}",m):
-            flash("Enter both 6-digit OTPs.","error"); return redirect(url_for("verify_otp",challenge_id=cid))
-        challenge,error=verify_otp_challenge(cid,e,m)
-        if error:
-            flash(error,"error"); return redirect(url_for("verify_otp",challenge_id=cid))
-        payload=json.loads(challenge["payload"] or "{}")
-        if challenge["purpose"]=="registration":
-            try:
-                with get_db() as db:
-                    cur=db.execute("INSERT INTO users(name,email,password_hash,role,created_at,phone) VALUES(?,?,?,?,?,?)",
-                        (payload["name"],challenge["email"],payload["password_hash"],payload["role"],now(),challenge["phone"]))
-                    if payload["role"]=="pharmacy":
-                        ph=payload["pharmacy"]
-                        db.execute("INSERT INTO pharmacies(owner_id,name,address,city,phone,created_at) VALUES(?,?,?,?,?,?)",
-                            (cur.lastrowid,ph["pharmacy_name"],ph["address"],ph["city"],ph["phone"],now()))
-            except sqlite3.IntegrityError:
-                flash("This email or mobile is already registered.","error"); return redirect(url_for("register"))
-            flash("Email and mobile verified. Account created; please log in."); return redirect(url_for("login"))
-        if challenge["purpose"]=="login":
-            with get_db() as db:
-                user=db.execute("SELECT * FROM users WHERE lower(email)=lower(?)",(challenge["email"],)).fetchone()
-            if not user:
-                flash("Account not found. Please log in again.","error"); return redirect(url_for("login"))
+            user = db.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        if user and check_password_hash(user["password_hash"], password):
             session.clear()
-            session["user"]={"id":user["id"],"name":user["name"],"email":user["email"],"role":user["role"],
-                "premium_until":user["premium_until"] if "premium_until" in user.keys() else ""}
-            flash("Welcome back, "+user["name"]+"!"); return redirect(url_for("dashboard"))
-        if challenge["purpose"]=="forgot-password":
-            with get_db() as db:
-                user=db.execute("SELECT id FROM users WHERE email=? AND phone=?",(challenge["email"],challenge["phone"])).fetchone()
-            if not user:
-                flash("Account verification failed. Start again.","error"); return redirect(url_for("forgot_password"))
-            session["password_reset_user_id"]=user["id"]; session["password_reset_verified_at"]=now()
-            return redirect(url_for("reset_password"))
-        flash("Unsupported verification request.","error"); return redirect(url_for("login"))
-    with get_db() as db:
-        row=db.execute("SELECT id,consumed FROM otp_challenges WHERE id=?",(cid,)).fetchone()
-    if not row or row["consumed"]:
-        flash("Verification session is invalid. Start again.","error"); return redirect(url_for("login"))
-    return page("Verify OTP",OTP_VERIFY,challenge_id=cid)
-
-
-@app.route("/forgot-password",methods=["GET","POST"])
-def forgot_password():
-    if request.method=="POST":
-        email=request.form.get("email","").strip().lower(); phone=request.form.get("phone","").strip()
-        if not valid_mobile(phone):
-            flash("Enter a valid international mobile number.","error"); return page("Forgot password",FORGOT_PASSWORD)
-        with get_db() as db:
-            user=db.execute("SELECT email,phone FROM users WHERE lower(email)=lower(?) AND phone=?",(email,phone)).fetchone()
-        if user:
-            cid,error=create_otp_challenge("forgot-password",user["email"],user["phone"])
-            if error:
-                flash(error,"error"); return page("Forgot password",FORGOT_PASSWORD)
-            flash("If the account details match, OTPs have been sent.")
-            return redirect(url_for("verify_otp",challenge_id=cid))
-        flash("If the account details match, OTPs have been sent.")
-        return redirect(url_for("login"))
-    return page("Forgot password",FORGOT_PASSWORD)
-
-
-@app.route("/reset-password",methods=["GET","POST"])
-def reset_password():
-    uid=session.get("password_reset_user_id"); verified=session.get("password_reset_verified_at")
-    if not uid or not verified:
-        flash("Verify both OTPs before resetting your password.","error"); return redirect(url_for("forgot_password"))
-    try:
-        if (datetime.now().astimezone()-datetime.fromisoformat(verified)).total_seconds()>600:
-            session.pop("password_reset_user_id",None); session.pop("password_reset_verified_at",None)
-            flash("Password reset verification expired. Verify again.","error"); return redirect(url_for("forgot_password"))
-    except ValueError:
-        return redirect(url_for("forgot_password"))
-    if request.method=="POST":
-        password=request.form.get("password",""); confirm=request.form.get("confirm_password","")
-        if len(password)<8 or len(password)>128:
-            flash("Password must be 8–128 characters.","error"); return page("Reset password",RESET_PASSWORD)
-        if password!=confirm:
-            flash("Passwords do not match.","error"); return page("Reset password",RESET_PASSWORD)
-        with get_db() as db:
-            db.execute("UPDATE users SET password_hash=? WHERE id=?",(generate_password_hash(password),uid))
-        session.pop("password_reset_user_id",None); session.pop("password_reset_verified_at",None)
-        flash("Password reset successfully. Please log in."); return redirect(url_for("login"))
-    return page("Reset password",RESET_PASSWORD)
+            session["user"] = {"id": user["id"], "name": user["name"], "email": user["email"], "role": user["role"], "premium_until": user["premium_until"] if "premium_until" in user.keys() else ""}
+            flash("Welcome back, " + user["name"] + "!")
+            return redirect(url_for("dashboard"))
+        flash("Invalid email or password.", "error")
+    return page("Log in", LOGIN)
 
 @app.route("/logout")
 def logout():
@@ -903,17 +654,13 @@ def create_admin():
     email = input("Admin email: ").strip().lower()
     password = input("Admin password (minimum 12 characters): ")
     name = input("Admin name: ").strip() or "MediFind Administrator"
-    phone = input("Admin mobile number with country code (+919876543210): ").strip()
     if len(password) < 12:
         print("Password must be at least 12 characters.")
         return
     try:
         with get_db() as db:
-            if not valid_mobile(phone):
-                print("Enter a valid international mobile number.")
-                return
-            db.execute("INSERT INTO users(name,email,password_hash,role,created_at,phone) VALUES(?,?,?,?,?,?)",
-                       (name,email,generate_password_hash(password),"admin",now(),phone))
+            db.execute("INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)",
+                       (name,email,generate_password_hash(password),"admin",now()))
         print("Admin account created. Start the app with: python app.py")
     except sqlite3.IntegrityError:
         print("That email is already registered.")
@@ -923,5 +670,4 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--create-admin":
         create_admin()
     else:
-        app.run(host="127.0.0.1", port=5000, debug=False)
- 
+        app.run(host="127.0.0.1", port=5000, debug=True) 
